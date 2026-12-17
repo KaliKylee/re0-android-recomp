@@ -1,6 +1,7 @@
 // ppc.h - runtime minimo do re0-android-recomp (etapa 2).
 // Estado da CPU, memoria big-endian e auxiliares usados pelo C++ gerado.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,9 @@ struct CPU {
     double f[32];
     uint32_t cr;   // campo CR0 no nibble mais alto (bit 0 do PowerPC = bit 31)
     uint32_t lr, ctr, xer;
+    uint32_t fpscr, hid2;
+    uint32_t gqr[8];   // registradores de quantizacao (paired singles)
+    double ps1[32];    // segunda metade dos paired singles (ps0 fica em f[])
 };
 
 // ---- memoria ---------------------------------------------------------
@@ -77,6 +81,71 @@ inline void cmps(CPU& c, unsigned f, int32_t a, int32_t b) {
 }
 inline void cmpu(CPU& c, unsigned f, uint32_t a, uint32_t b) {
     cr_setf(c, f, (a < b ? 8 : (a > b ? 4 : 2)) | ((c.xer >> 31) & 1));
+}
+
+// ---- ponto flutuante --------------------------------------------------
+inline double bitsd(uint64_t v) { double d; memcpy(&d, &v, 8); return d; }
+inline uint32_t lowbits(double d) { uint64_t v; memcpy(&v, &d, 8); return (uint32_t)v; }
+inline double rdf32(uint32_t a) { uint32_t v = rd32(a); float f; memcpy(&f, &v, 4); return (double)f; }
+inline void wrf32(uint32_t a, double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); wr32(a, v); }
+inline double rdf64(uint32_t a) {
+    uint64_t v; memcpy(&v, P(a), 8); v = __builtin_bswap64(v);
+    double d; memcpy(&d, &v, 8); return d;
+}
+inline void wrf64(uint32_t a, double d) {
+    uint64_t v; memcpy(&v, &d, 8); v = __builtin_bswap64(v); memcpy(P(a), &v, 8);
+}
+inline void wrfiw(uint32_t a, double d) { wr32(a, lowbits(d)); }
+
+inline double fctiw_(double v) {
+    int32_t r;
+    if (v != v) r = INT32_MIN;
+    else if (v >= 2147483648.0) r = INT32_MAX;
+    else if (v <= -2147483649.0) r = INT32_MIN;
+    else r = (int32_t)v;
+    return bitsd(0xFFF8000000000000ull | (uint32_t)r);
+}
+inline double fctiwz(double v) { return fctiw_(v); }
+inline double fctiw(double v) { return fctiw_(v == v ? nearbyint(v) : v); }
+inline void fcmp(CPU& c, unsigned f, double a, double b) {
+    cr_setf(c, f, (a != a || b != b) ? 1 : (a < b ? 8 : (a > b ? 4 : 2)));
+}
+
+// ---- paired singles: carga/gravacao quantizada -------------------------
+inline double clampd(double v, double lo, double hi) { return v != v ? 0.0 : (v < lo ? lo : (v > hi ? hi : v)); }
+// tipos do GQR: 0 float, 4 u8, 5 u16, 6 s8, 7 s16
+inline double q_ld(uint32_t g, uint32_t a, uint32_t& n) {
+    uint32_t t = (g >> 16) & 7;
+    int sc = (g >> 24) & 0x3F; if (sc & 0x20) sc -= 0x40;
+    switch (t) {
+        case 4: n = 1; return ldexp((double)rd8(a), -sc);
+        case 5: n = 2; return ldexp((double)rd16(a), -sc);
+        case 6: n = 1; return ldexp((double)(int8_t)rd8(a), -sc);
+        case 7: n = 2; return ldexp((double)(int16_t)rd16(a), -sc);
+        default: n = 4; return rdf32(a);
+    }
+}
+inline void q_st(uint32_t g, uint32_t a, double v, uint32_t& n) {
+    uint32_t t = g & 7;
+    int sc = (g >> 8) & 0x3F; if (sc & 0x20) sc -= 0x40;
+    switch (t) {
+        case 4: n = 1; wr8(a, (uint8_t)clampd(ldexp(v, sc), 0, 255)); break;
+        case 5: n = 2; wr16(a, (uint16_t)clampd(ldexp(v, sc), 0, 65535)); break;
+        case 6: n = 1; wr8(a, (uint8_t)(int8_t)clampd(ldexp(v, sc), -128, 127)); break;
+        case 7: n = 2; wr16(a, (uint16_t)(int16_t)clampd(ldexp(v, sc), -32768, 32767)); break;
+        default: n = 4; wrf32(a, v);
+    }
+}
+inline void psq_load(CPU& c, unsigned d, uint32_t ea, unsigned w, unsigned i) {
+    uint32_t g = c.gqr[i], n = 0, n2 = 0;
+    double v0 = q_ld(g, ea, n);
+    double v1 = w ? 1.0 : q_ld(g, ea + n, n2);
+    c.f[d] = v0; c.ps1[d] = v1;
+}
+inline void psq_store(CPU& c, unsigned s, uint32_t ea, unsigned w, unsigned i) {
+    uint32_t g = c.gqr[i], n = 0, n2 = 0;
+    q_st(g, ea, c.f[s], n);
+    if (!w) q_st(g, ea + n, c.ps1[s], n2);
 }
 
 // ---- funcoes e chamadas indiretas ------------------------------------

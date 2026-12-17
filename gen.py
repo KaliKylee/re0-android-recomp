@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """re0-android-recomp, etapa 2: gera C++ a partir do main.dol.
 
-Traduz inteiros, memoria, comparacoes e desvios. Funcoes com qualquer
+Traduz inteiros, memoria, comparacoes, desvios, ponto flutuante e paired singles. Funcoes com qualquer
 instrucao ainda nao suportada viram um stub que avisa e aborta; o relatorio
 mostra quais instrucoes bloqueiam mais funcoes.
 
@@ -77,10 +77,46 @@ LD_X = {"lwzx": ("rd32", 0), "lwzux": ("rd32", 1), "lbzx": ("rd8", 0),
 ST_X = {"stwx": ("wr32", 0), "stwux": ("wr32", 1), "stbx": ("wr8", 0),
         "stbux": ("wr8", 1), "sthx": ("wr16", 0), "sthux": ("wr16", 1)}
 NOPS = {"sync", "isync", "eieio", "dcbf", "dcbst", "dcbt", "dcbtst", "dcbi", "icbi"}
-SPRS = {1: "xer", 8: "lr", 9: "ctr"}
+SPRS = {1: "c.xer", 8: "c.lr", 9: "c.ctr", 920: "c.hid2"}
+for _i in range(8):
+    SPRS[912 + _i] = "c.gqr[%d]" % _i
 RC_D = set(ARIT)
 RC_A = set(LOGIC) | {"rlwinm", "rlwimi", "rlwnm", "slw", "srw", "sraw",
                      "srawi", "cntlzw", "extsb", "extsh"}
+
+
+# (tipo, funcao, preenche ps1, atualiza ra, indexado)
+FMEM = {
+    "lfs": ("ld", "rdf32", 1, 0, 0), "lfsu": ("ld", "rdf32", 1, 1, 0),
+    "lfsx": ("ld", "rdf32", 1, 0, 1), "lfsux": ("ld", "rdf32", 1, 1, 1),
+    "lfd": ("ld", "rdf64", 0, 0, 0), "lfdu": ("ld", "rdf64", 0, 1, 0),
+    "lfdx": ("ld", "rdf64", 0, 0, 1), "lfdux": ("ld", "rdf64", 0, 1, 1),
+    "stfs": ("st", "wrf32", 0, 0, 0), "stfsu": ("st", "wrf32", 0, 1, 0),
+    "stfsx": ("st", "wrf32", 0, 0, 1), "stfsux": ("st", "wrf32", 0, 1, 1),
+    "stfd": ("st", "wrf64", 0, 0, 0), "stfdu": ("st", "wrf64", 0, 1, 0),
+    "stfdx": ("st", "wrf64", 0, 0, 1), "stfdux": ("st", "wrf64", 0, 1, 1),
+    "stfiwx": ("st", "wrfiw", 0, 0, 1),
+}
+# nome: (expressao, arredonda para single)
+FA = {
+    "fadd": ("{a} + {b}", 0), "fsub": ("{a} - {b}", 0), "fmul": ("{a} * {c}", 0),
+    "fdiv": ("{a} / {b}", 0), "fmadd": ("fma({a}, {c}, {b})", 0),
+    "fmsub": ("fma({a}, {c}, -{b})", 0), "fnmadd": ("-fma({a}, {c}, {b})", 0),
+    "fnmsub": ("-fma({a}, {c}, -{b})", 0), "frsqrte": ("1.0 / sqrt({b})", 0),
+    "fadds": ("{a} + {b}", 1), "fsubs": ("{a} - {b}", 1), "fmuls": ("{a} * {c}", 1),
+    "fdivs": ("{a} / {b}", 1), "fmadds": ("fma({a}, {c}, {b})", 1),
+    "fmsubs": ("fma({a}, {c}, -{b})", 1), "fnmadds": ("-fma({a}, {c}, {b})", 1),
+    "fnmsubs": ("-fma({a}, {c}, -{b})", 1), "fsqrts": ("sqrt({b})", 1),
+    "fres": ("1.0 / {b}", 1),
+}
+FMISC = {"fmr", "fneg", "fabs", "fnabs", "frsp", "fsel", "fctiw", "fctiwz",
+         "fcmpu", "fcmpo", "mffs", "mtfsf"}
+PSQ = {"psq_l", "psq_lu", "psq_st", "psq_stu"}
+PSOPS = {"ps_add", "ps_sub", "ps_mul", "ps_div", "ps_madd", "ps_msub", "ps_nmadd",
+         "ps_nmsub", "ps_muls0", "ps_muls1", "ps_madds0", "ps_madds1", "ps_sum0",
+         "ps_sum1", "ps_merge00", "ps_merge01", "ps_merge10", "ps_merge11", "ps_mr",
+         "ps_neg", "ps_abs", "ps_nabs", "ps_sel", "ps_res", "ps_rsqrte",
+         "ps_cmpu0", "ps_cmpo0", "ps_cmpu1", "ps_cmpo1"}
 
 
 def alvo_desvio(x, a):
@@ -254,9 +290,9 @@ def insn(x, a, ini, fim, starts):
         if spr not in SPRS:
             raise Nao("%s %d" % (nome, spr))
         if nome == "mfspr":
-            L.append("%s = c.%s;" % (R(d), SPRS[spr]))
+            L.append("%s = %s;" % (R(d), SPRS[spr]))
         else:
-            L.append("c.%s = %s;" % (SPRS[spr], R(d)))
+            L.append("%s = %s;" % (SPRS[spr], R(d)))
     elif nome == "mfcr":
         L.append("%s = c.cr;" % R(d))
     elif nome == "mtcrf":
@@ -271,6 +307,122 @@ def insn(x, a, ini, fim, starts):
         L.append("cr_set(c, %d, %s);" % (d, e))
     elif nome == "mcrf":
         L.append("cr_setf(c, %d, cr_getf(c, %d));" % ((x >> 23) & 7, (x >> 18) & 7))
+    # ---- ponto flutuante e paired singles ----
+    elif (nome in FMEM or nome in FA or nome in FMISC or nome in PSQ
+          or nome in PSOPS):
+        if rc:
+            raise Nao(nome + ".")
+        fc = (x >> 6) & 31
+
+        def F(i):
+            return "c.f[%d]" % i
+
+        def P1(i):
+            return "c.ps1[%d]" % i
+
+        if nome in FMEM:
+            tipo, fn, fill, upd, idx = FMEM[nome]
+            if idx:
+                soma = R(rb) if ra == 0 else "%s + %s" % (R(ra), R(rb))
+            else:
+                soma = ea_d()
+            if upd and ra == 0:
+                raise Nao(nome + " invalida")
+            if tipo == "ld":
+                corpo = "%s = %s(ea);" % (F(d), fn)
+                if fill:
+                    corpo += " %s = %s;" % (P1(d), F(d))
+            else:
+                corpo = "%s(ea, %s);" % (fn, F(d))
+            if upd:
+                corpo += " %s = ea;" % R(ra)
+            L.append("{ uint32_t ea = %s; %s }" % (soma, corpo))
+        elif nome in FA:
+            expr, single = FA[nome]
+            e = expr.format(a=F(ra), b=F(rb), c=F(fc))
+            if single:
+                L.append("{ double v = (double)(float)(%s); %s = v; %s = v; }"
+                         % (e, F(d), P1(d)))
+            else:
+                L.append("%s = %s;" % (F(d), e))
+        elif nome in FMISC:
+            if nome == "fmr":
+                L.append("%s = %s;" % (F(d), F(rb)))
+            elif nome == "fneg":
+                L.append("%s = -%s;" % (F(d), F(rb)))
+            elif nome == "fabs":
+                L.append("%s = fabs(%s);" % (F(d), F(rb)))
+            elif nome == "fnabs":
+                L.append("%s = -fabs(%s);" % (F(d), F(rb)))
+            elif nome == "frsp":
+                L.append("%s = (double)(float)%s;" % (F(d), F(rb)))
+            elif nome == "fsel":
+                L.append("%s = (%s >= 0.0) ? %s : %s;" % (F(d), F(ra), F(fc), F(rb)))
+            elif nome in ("fctiw", "fctiwz"):
+                L.append("%s = %s(%s);" % (F(d), nome, F(rb)))
+            elif nome in ("fcmpu", "fcmpo"):
+                L.append("fcmp(c, %d, %s, %s);" % ((x >> 23) & 7, F(ra), F(rb)))
+            elif nome == "mffs":
+                L.append("%s = bitsd(0xFFF8000000000000ull | c.fpscr);" % F(d))
+            else:  # mtfsf
+                fm = (x >> 17) & 0xFF
+                m = 0
+                for i in range(8):
+                    if fm & (0x80 >> i):
+                        m |= 0xF << (28 - 4 * i)
+                L.append("c.fpscr = (c.fpscr & %s) | (lowbits(%s) & %s);"
+                         % (u32(~m), F(rb), u32(m)))
+        elif nome in PSQ:
+            W = (x >> 15) & 1
+            I = (x >> 12) & 7
+            dd = x & 0xFFF
+            if dd & 0x800:
+                dd -= 0x1000
+            ea = u32(dd) if ra == 0 else "%s + %s" % (R(ra), u32(dd))
+            fn = "psq_load" if nome.startswith("psq_l") else "psq_store"
+            if nome.endswith("u"):
+                if ra == 0:
+                    raise Nao(nome + " invalida")
+                L.append("{ uint32_t ea = %s; %s(c, %d, ea, %d, %d); %s = ea; }"
+                         % (ea, fn, d, W, I, R(ra)))
+            else:
+                L.append("%s(c, %d, %s, %d, %d);" % (fn, d, ea, W, I))
+        else:
+            A0, A1, B0, B1, C0, C1 = F(ra), P1(ra), F(rb), P1(rb), F(fc), P1(fc)
+
+            def S(e):
+                return "(double)(float)(%s)" % e
+
+            if nome.startswith("ps_cmp"):
+                u, v = (A0, B0) if nome.endswith("0") else (A1, B1)
+                L.append("fcmp(c, %d, %s, %s);" % ((x >> 23) & 7, u, v))
+            else:
+                t = {
+                    "ps_add": (S(A0 + " + " + B0), S(A1 + " + " + B1)),
+                    "ps_sub": (S(A0 + " - " + B0), S(A1 + " - " + B1)),
+                    "ps_mul": (S(A0 + " * " + C0), S(A1 + " * " + C1)),
+                    "ps_div": (S(A0 + " / " + B0), S(A1 + " / " + B1)),
+                    "ps_madd": (S("fma(%s, %s, %s)" % (A0, C0, B0)), S("fma(%s, %s, %s)" % (A1, C1, B1))),
+                    "ps_msub": (S("fma(%s, %s, -%s)" % (A0, C0, B0)), S("fma(%s, %s, -%s)" % (A1, C1, B1))),
+                    "ps_nmadd": (S("-fma(%s, %s, %s)" % (A0, C0, B0)), S("-fma(%s, %s, %s)" % (A1, C1, B1))),
+                    "ps_nmsub": (S("-fma(%s, %s, -%s)" % (A0, C0, B0)), S("-fma(%s, %s, -%s)" % (A1, C1, B1))),
+                    "ps_muls0": (S(A0 + " * " + C0), S(A1 + " * " + C0)),
+                    "ps_muls1": (S(A0 + " * " + C1), S(A1 + " * " + C1)),
+                    "ps_madds0": (S("fma(%s, %s, %s)" % (A0, C0, B0)), S("fma(%s, %s, %s)" % (A1, C0, B1))),
+                    "ps_madds1": (S("fma(%s, %s, %s)" % (A0, C1, B0)), S("fma(%s, %s, %s)" % (A1, C1, B1))),
+                    "ps_sum0": (S(A0 + " + " + B1), C1),
+                    "ps_sum1": (C0, S(A0 + " + " + B1)),
+                    "ps_merge00": (A0, B0), "ps_merge01": (A0, B1),
+                    "ps_merge10": (A1, B0), "ps_merge11": (A1, B1),
+                    "ps_mr": (B0, B1), "ps_neg": ("-" + B0, "-" + B1),
+                    "ps_abs": ("fabs(%s)" % B0, "fabs(%s)" % B1),
+                    "ps_nabs": ("-fabs(%s)" % B0, "-fabs(%s)" % B1),
+                    "ps_sel": ("(%s >= 0.0 ? %s : %s)" % (A0, C0, B0), "(%s >= 0.0 ? %s : %s)" % (A1, C1, B1)),
+                    "ps_res": (S("1.0 / " + B0), S("1.0 / " + B1)),
+                    "ps_rsqrte": (S("1.0 / sqrt(%s)" % B0), S("1.0 / sqrt(%s)" % B1)),
+                }[nome]
+                L.append("{ double v0 = %s, v1 = %s; %s = v0; %s = v1; }"
+                         % (t[0], t[1], F(d), P1(d)))
     # ---- desvios ----
     elif nome == "b":
         if x & 2:
