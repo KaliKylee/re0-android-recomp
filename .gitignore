@@ -1,0 +1,7 @@
+*.iso
+*.gcm
+*.rvz
+*.ciso
+*.nkit
+build/
+__pycache__/
