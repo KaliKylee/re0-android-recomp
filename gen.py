@@ -706,9 +706,10 @@ def fundir_tabelas(codigo, dados, starts, duros):
             for k, x in enumerate(pal):
                 if x != 0x4E800420:
                     continue
-                r = achar_tabela(pal, k, s, e, dados, None, fim_secao(codigo, s))
+                lim = min([t for t in lista if t > s and t in duros] + [fim_secao(codigo, s)])
+                r = achar_tabela(pal, k, s, e, dados, None, lim)
                 if not r:  # falhou por completo: tenta sem exigir o cmplwi
-                    r = achar_tabela(pal, k, s, e, dados, None, fim_secao(codigo, s), True)
+                    r = achar_tabela(pal, k, s, e, dados, None, lim, True)
                 if not r:
                     continue
                 topo = max(r[1]) + 4

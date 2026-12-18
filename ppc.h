@@ -22,19 +22,45 @@ struct CPU {
 };
 
 // ---- memoria ---------------------------------------------------------
-// Aloque 32 MB e aponte g_mem para eles. Os enderecos 0x80000000 e
-// 0xC0000000 caem no mesmo lugar (espelhos do GameCube).
-// TODO: interceptar 0xCC000000 (registradores de hardware) no runtime.
+// RAM: 24 MB em 0x80000000 (cache) e 0xC0000000 (espelho); g_mem tem 32 MB.
+// Hardware: 0xCC000000 (registradores e fila de GX) e 0xC8000000 (EFB) vao
+// para mmio_read/mmio_write (mmio.cpp). Cache travado: 0xE0000000, 16 KB.
 inline uint8_t* g_mem = nullptr;
-inline uint8_t* P(uint32_t a) { return g_mem + (a & 0x01FFFFFFu); }
+inline uint8_t g_lc[0x4000];
+uint32_t mmio_read(uint32_t addr, unsigned size);
+void mmio_write(uint32_t addr, uint32_t value, unsigned size);
 
-inline uint32_t rd32(uint32_t a) { uint32_t v; memcpy(&v, P(a), 4); return __builtin_bswap32(v); }
-inline uint32_t rd16(uint32_t a) { uint16_t v; memcpy(&v, P(a), 2); return __builtin_bswap16(v); }
+inline bool is_mmio(uint32_t a) { uint32_t t = a >> 24; return t == 0xCC || t == 0xC8; }
+inline uint8_t* P(uint32_t a) {
+    if ((a >> 28) == 0xE) return g_lc + (a & 0x3FFFu);
+    return g_mem + (a & 0x01FFFFFFu);
+}
+
+inline uint32_t rd32(uint32_t a) {
+    if (is_mmio(a)) return mmio_read(a, 4);
+    uint32_t v; memcpy(&v, P(a), 4); return __builtin_bswap32(v);
+}
+inline uint32_t rd16(uint32_t a) {
+    if (is_mmio(a)) return mmio_read(a, 2) & 0xFFFF;
+    uint16_t v; memcpy(&v, P(a), 2); return __builtin_bswap16(v);
+}
 inline uint32_t rd16s(uint32_t a) { return (uint32_t)(int32_t)(int16_t)rd16(a); }
-inline uint32_t rd8(uint32_t a) { return *P(a); }
-inline void wr32(uint32_t a, uint32_t v) { v = __builtin_bswap32(v); memcpy(P(a), &v, 4); }
-inline void wr16(uint32_t a, uint32_t v) { uint16_t h = __builtin_bswap16((uint16_t)v); memcpy(P(a), &h, 2); }
-inline void wr8(uint32_t a, uint32_t v) { *P(a) = (uint8_t)v; }
+inline uint32_t rd8(uint32_t a) {
+    if (is_mmio(a)) return mmio_read(a, 1) & 0xFF;
+    return *P(a);
+}
+inline void wr32(uint32_t a, uint32_t v) {
+    if (is_mmio(a)) { mmio_write(a, v, 4); return; }
+    v = __builtin_bswap32(v); memcpy(P(a), &v, 4);
+}
+inline void wr16(uint32_t a, uint32_t v) {
+    if (is_mmio(a)) { mmio_write(a, v & 0xFFFF, 2); return; }
+    uint16_t h = __builtin_bswap16((uint16_t)v); memcpy(P(a), &h, 2);
+}
+inline void wr8(uint32_t a, uint32_t v) {
+    if (is_mmio(a)) { mmio_write(a, v & 0xFF, 1); return; }
+    *P(a) = (uint8_t)v;
+}
 
 // ---- aritmetica ------------------------------------------------------
 constexpr uint32_t XER_CA = 0x20000000u;
@@ -93,11 +119,15 @@ inline uint32_t lowbits(double d) { uint64_t v; memcpy(&v, &d, 8); return (uint3
 inline double rdf32(uint32_t a) { uint32_t v = rd32(a); float f; memcpy(&f, &v, 4); return (double)f; }
 inline void wrf32(uint32_t a, double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); wr32(a, v); }
 inline double rdf64(uint32_t a) {
-    uint64_t v; memcpy(&v, P(a), 8); v = __builtin_bswap64(v);
+    uint64_t v;
+    if (is_mmio(a)) v = ((uint64_t)mmio_read(a, 4) << 32) | mmio_read(a + 4, 4);
+    else { memcpy(&v, P(a), 8); v = __builtin_bswap64(v); }
     double d; memcpy(&d, &v, 8); return d;
 }
 inline void wrf64(uint32_t a, double d) {
-    uint64_t v; memcpy(&v, &d, 8); v = __builtin_bswap64(v); memcpy(P(a), &v, 8);
+    uint64_t v; memcpy(&v, &d, 8);
+    if (is_mmio(a)) { mmio_write(a, (uint32_t)(v >> 32), 4); mmio_write(a + 4, (uint32_t)v, 4); return; }
+    v = __builtin_bswap64(v); memcpy(P(a), &v, 8);
 }
 inline void wrfiw(uint32_t a, double d) { wr32(a, lowbits(d)); }
 
