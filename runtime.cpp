@@ -34,11 +34,12 @@ int main(int argc, char** argv) {
 
     std::vector<uint8_t> dol = ler(argv[1]);
     if (dol.size() < 0x100) { fprintf(stderr, "nao consegui ler %s\n", argv[1]); return 1; }
+    // o BSS do cabecalho pode cobrir secoes de dados (.sdata): zera antes de carregar
+    memset(P(be32(&dol[0xD8])), 0, be32(&dol[0xDC]));
     for (int i = 0; i < 18; i++) {
         uint32_t off = be32(&dol[4 * i]), addr = be32(&dol[0x48 + 4 * i]), size = be32(&dol[0x90 + 4 * i]);
         if (size) memcpy(P(addr), &dol[off], size);
     }
-    memset(P(be32(&dol[0xD8])), 0, be32(&dol[0xDC]));  // BSS
     uint32_t entrada = be32(&dol[0xE0]);
 
     // memoria baixa, como o IPL deixa (valores de referencia: ajuste se o boot reclamar)
