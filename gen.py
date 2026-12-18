@@ -11,6 +11,7 @@ saida:  build/gen/ (part_*.cpp, funcs.h, dispatch.cpp, ppc.h)
 """
 import os
 import shutil
+import struct
 import sys
 from bisect import bisect_right
 from collections import Counter
@@ -144,7 +145,7 @@ def condicao(bo, bi):
     return " && ".join(partes) if partes else None
 
 
-def insn(x, a, ini, fim, starts):
+def insn(x, a, ini, fim, starts, tab=None):
     """Devolve as linhas de C++ de uma instrucao, ou levanta Nao."""
     op = x >> 26
     d = (x >> 21) & 31
@@ -287,12 +288,20 @@ def insn(x, a, ini, fim, starts):
     # ---- registradores especiais ----
     elif nome in ("mfspr", "mtspr"):
         spr = ra | (rb << 5)
-        if spr not in SPRS:
-            raise Nao("%s %d" % (nome, spr))
+        reg = SPRS.get(spr, "c.spr[%d]" % spr)
         if nome == "mfspr":
-            L.append("%s = %s;" % (R(d), SPRS[spr]))
+            L.append("%s = %s;" % (R(d), reg))
         else:
-            L.append("%s = %s;" % (SPRS[spr], R(d)))
+            L.append("%s = %s;" % (reg, R(d)))
+    elif nome == "mfmsr":
+        L.append("%s = c.msr;" % R(d))
+    elif nome == "mtmsr":
+        L.append("c.msr = %s;" % R(d))
+    elif nome == "mftb":
+        tbr = ra | (rb << 5)
+        if tbr not in (268, 269):
+            raise Nao("mftb %d" % tbr)
+        L.append("%s = tb_read(%d);" % (R(d), tbr))
     elif nome == "mfcr":
         L.append("%s = c.cr;" % R(d))
     elif nome == "mtcrf":
@@ -447,13 +456,20 @@ def insn(x, a, ini, fim, starts):
         take = " ".join(tomar((a + t) & 0xFFFFFFFF))
         L.append(take if cond is None else "if (%s) { %s }" % (cond, take))
     elif nome == "bclr":
-        if x & 1:
-            raise Nao("bclrl")
         cond = condicao(d, ra)
-        L.append("return;" if cond is None else "if (%s) return;" % cond)
+        if x & 1:  # blrl: chamada para o endereco que esta em LR
+            if cond is not None:
+                raise Nao("bclrl condicional")
+            L.append("{ uint32_t t = c.lr; c.lr = %s; call_ind(c, t); }" % u32(a + 4))
+        else:
+            L.append("return;" if cond is None else "if (%s) return;" % cond)
     elif nome == "bcctr":
         if x & 1 and d == 20:
             L.append("c.lr = %s; call_ind(c, c.ctr);" % u32(a + 4))
+        elif not x & 1 and d == 20 and tab and a in tab:
+            casos = " ".join("case %s: goto L_%08X;" % (u32(t), t) for t in tab[a])
+            L.append("switch (c.ctr) { %s default: unsupported(c, %s, \"bctr fora da tabela\"); }"
+                     % (casos, u32(a)))
         else:
             raise Nao("bctr")
     else:
@@ -473,13 +489,134 @@ def terminal(x):
     return op == 19 and (x >> 1) & 0x3FF == 16 and (x >> 21) & 31 == 20 and not x & 1
 
 
-def traduzir(ini, fim, palavras, starts):
+def secoes(caminho):
+    """Todas as secoes do DOL: (endereco, bytes, eh_codigo)."""
+    d = open(caminho, "rb").read()
+    off = struct.unpack(">18I", d[0x00:0x48])
+    addr = struct.unpack(">18I", d[0x48:0x90])
+    size = struct.unpack(">18I", d[0x90:0xD8])
+    return [(addr[i], d[off[i]:off[i] + size[i]], i < 7) for i in range(18) if size[i]]
+
+
+def ler32(dados, a):
+    for ini, b, _ in dados:
+        if ini <= a and a + 4 <= ini + len(b):
+            return struct.unpack(">I", b[a - ini:a - ini + 4])[0]
+    return None
+
+
+def achar_tabela(pal, k, ini, fim, dados):
+    """Procura a tabela de um 'bctr' (padrao lis/addi + lwzx + mtctr).
+    Devolve (endereco_da_tabela, [alvos]) ou None."""
+    for j in range(k - 1, max(-1, k - 40), -1):
+        x = pal[j]
+        if x >> 26 != 31 or (x >> 1) & 0x3FF != 23:  # lwzx
+            continue
+        for reg in ((x >> 16) & 31, (x >> 11) & 31):
+            if reg == 0:
+                continue
+            lo = hi = None
+            for m in range(j - 1, max(-1, j - 40), -1):
+                y = pal[m]
+                o, yd, ya = y >> 26, (y >> 21) & 31, (y >> 16) & 31
+                if lo is None and o == 14 and yd == reg and ya == reg:
+                    lo = s16(y & 0xFFFF)
+                elif lo is None and o == 24 and yd == reg and ya == reg:
+                    lo = y & 0xFFFF
+                elif o == 15 and yd == reg and ya == 0:
+                    hi = (y & 0xFFFF) << 16
+                    break
+            if hi is None or lo is None:
+                continue
+            base = (hi + lo) & 0xFFFFFFFF
+            alvos = []
+            a = base
+            while True:
+                v = ler32(dados, a)
+                if v is None or v & 3 or not (ini <= v < fim):
+                    break
+                if v not in alvos:
+                    alvos.append(v)
+                a += 4
+            if alvos:
+                return base, alvos
+    return None
+
+
+def faixas(codigo, lista):
+    """(inicio, fim, palavras) de cada funcao."""
+    for ini, w in codigo:
+        fim_sec = ini + 4 * len(w)
+        ss = [s for s in lista if ini <= s < fim_sec]
+        for i, s in enumerate(ss):
+            e = ss[i + 1] if i + 1 < len(ss) else fim_sec
+            yield s, e, w[(s - ini) // 4:(e - ini) // 4]
+
+
+def palavra_em(codigo, a):
+    for ini, w in codigo:
+        if ini <= a < ini + 4 * len(w):
+            return w[(a - ini) // 4]
+    return None
+
+
+def inicio_plausivel(codigo, v):
+    """v parece o comeco de uma funcao? (a instrucao anterior termina um bloco)"""
+    if v & 3 or palavra_em(codigo, v) is None:
+        return False
+    ant = palavra_em(codigo, v - 4)
+    return ant is None or ant == 0 or terminal(ant) or ant in (0x4E800420, 0x4C000064)
+
+
+def candidatos(codigo, dados, lista):
+    """Enderecos de funcoes referenciados por ponteiros em dados ou por lis/addi."""
+    tab_words = set()
+    for s, e, pal in faixas(codigo, lista):
+        for k, x in enumerate(pal):
+            if x == 0x4E800420:
+                r = achar_tabela(pal, k, s, e, dados)
+                if r:
+                    tab_words.update(r[0] + 4 * j for j in range(len(r[1])))
+    achados = set()
+    for ini, b, eh_cod in dados:
+        if eh_cod:
+            continue
+        for p in range(0, len(b) - 3, 4):
+            if ini + p in tab_words:
+                continue
+            v = struct.unpack(">I", b[p:p + 4])[0]
+            if inicio_plausivel(codigo, v):
+                achados.add(v)
+    for ini, w in codigo:
+        for k, x in enumerate(w):
+            if x >> 26 == 15 and (x >> 16) & 31 == 0:  # lis rX, hi
+                rx, hi = (x >> 21) & 31, (x & 0xFFFF) << 16
+                for y in w[k + 1:k + 9]:
+                    o, yd, ya = y >> 26, (y >> 21) & 31, (y >> 16) & 31
+                    if o == 14 and yd == rx and ya == rx:
+                        v = (hi + s16(y & 0xFFFF)) & 0xFFFFFFFF
+                    elif o == 24 and yd == rx and ya == rx:
+                        v = hi | (y & 0xFFFF)
+                    else:
+                        continue
+                    if inicio_plausivel(codigo, v):
+                        achados.add(v)
+                    break
+    return achados
+
+
+def traduzir(ini, fim, palavras, starts, dados):
     """Devolve (linhas, bloqueios). linhas e None se algo nao e suportado."""
-    alvos = set()
+    alvos, tab = set(), {}
     for k, x in enumerate(palavras):
         t = alvo_desvio(x, ini + 4 * k)
         if t is not None and ini <= t < fim:
             alvos.add(t)
+        elif x == 0x4E800420:
+            r = achar_tabela(palavras, k, ini, fim, dados)
+            if r:
+                tab[ini + 4 * k] = r[1]
+                alvos.update(r[1])
     out, bloq = [], set()
     ultima = None
     for k, x in enumerate(palavras):
@@ -490,7 +627,7 @@ def traduzir(ini, fim, palavras, starts):
             continue
         ultima = x
         try:
-            out += insn(x, a, ini, fim, starts)
+            out += insn(x, a, ini, fim, starts, tab)
         except Nao as e:
             bloq.add(str(e))
     if ultima is None or not terminal(ultima):
@@ -505,7 +642,9 @@ def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     codigo, entrada = carregar(sys.argv[1])
+    dados = secoes(sys.argv[1])
     starts = set(achar_funcoes(codigo, entrada)) | {i for i, _ in codigo}
+    starts |= candidatos(codigo, dados, sorted(starts))
 
     # desvios (sem link) que saem da funcao viram novos pontos de entrada
     lista = sorted(starts)
@@ -529,7 +668,7 @@ def main():
         for i, s in enumerate(ss):
             e = ss[i + 1] if i + 1 < len(ss) else fim_sec
             pal = w[(s - ini) // 4:(e - ini) // 4]
-            linhas, bloq = traduzir(s, e, pal, starts)
+            linhas, bloq = traduzir(s, e, pal, starts, dados)
             n = sum(1 for p in pal if p)
             tot_insn += n
             if linhas is None:

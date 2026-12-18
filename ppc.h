@@ -1,6 +1,7 @@
 // ppc.h - runtime minimo do re0-android-recomp (etapa 2).
 // Estado da CPU, memoria big-endian e auxiliares usados pelo C++ gerado.
 #pragma once
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +16,8 @@ struct CPU {
     uint32_t fpscr, hid2;
     uint32_t gqr[8];   // registradores de quantizacao (paired singles)
     double ps1[32];    // segunda metade dos paired singles (ps0 fica em f[])
+    uint32_t msr;
+    uint32_t spr[1024];  // SPRs sem tratamento especial (so guardam o valor)
 };
 
 // ---- memoria ---------------------------------------------------------
@@ -146,6 +149,15 @@ inline void psq_store(CPU& c, unsigned s, uint32_t ea, unsigned w, unsigned i) {
     uint32_t g = c.gqr[i], n = 0, n2 = 0;
     q_st(g, ea, c.f[s], n);
     if (!w) q_st(g, ea + n, c.ps1[s], n2);
+}
+
+// ---- time base (40,5 MHz) ----------------------------------------------
+inline uint32_t tb_read(unsigned which) {
+    static const auto t0 = std::chrono::steady_clock::now();
+    uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    uint64_t tb = ns * 81 / 2000;
+    return which == 269 ? (uint32_t)(tb >> 32) : (uint32_t)tb;
 }
 
 // ---- funcoes e chamadas indiretas ------------------------------------
