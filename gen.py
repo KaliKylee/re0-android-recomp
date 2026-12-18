@@ -530,7 +530,7 @@ def ler32(dados, a):
     return None
 
 
-def achar_tabela(pal, k, ini, fim, dados, info=None, lim_sec=None):
+def achar_tabela(pal, k, ini, fim, dados, info=None, lim_sec=None, relax=False):
     """Procura a tabela de um 'bctr' (padrao: constante + indice*4 + lwzx + mtctr).
     Segue lis/addi/ori/mr para achar o endereco da tabela e usa o 'cmplwi'
     anterior para saber quantos casos existem. Devolve (tabela, [alvos]) ou
@@ -585,7 +585,7 @@ def achar_tabela(pal, k, ini, fim, dados, info=None, lim_sec=None):
                             n = (z & 0xFFFF) + 1
                             break
                     break
-            lim = lim_sec if (n is not None and lim_sec is not None) else fim
+            lim = lim_sec if (lim_sec is not None and (n is not None or relax)) else fim
             alvos = []
             a = base
             cnt = 0
@@ -707,6 +707,8 @@ def fundir_tabelas(codigo, dados, starts, duros):
                 if x != 0x4E800420:
                     continue
                 r = achar_tabela(pal, k, s, e, dados, None, fim_secao(codigo, s))
+                if not r:  # falhou por completo: tenta sem exigir o cmplwi
+                    r = achar_tabela(pal, k, s, e, dados, None, fim_secao(codigo, s), True)
                 if not r:
                     continue
                 topo = max(r[1]) + 4
@@ -720,6 +722,35 @@ def fundir_tabelas(codigo, dados, starts, duros):
                     mudou = True
         if not mudou:
             break
+
+
+HW_BLOCOS = [(0x8000, "GXFIFO"), (0x6C00, "AI"), (0x6800, "EXI"), (0x6400, "SI"),
+             (0x6000, "DI"), (0x5000, "DSP"), (0x4000, "MI"), (0x3000, "PI"),
+             (0x2000, "VI"), (0x1000, "PE"), (0x0000, "CP")]
+HWMAP = {}  # funcao -> Counter de blocos de hardware acessados
+
+
+def mapa_hw(pal):
+    """Quais blocos de hardware (0xCC00xxxx) a funcao acessa, por constantes lis/addi."""
+    conhecido, res = {}, Counter()
+    for x in pal:
+        o, yd, ya = x >> 26, (x >> 21) & 31, (x >> 16) & 31
+        if o == 15 and ya == 0 and 0xCC00 <= (x & 0xFFFF) <= 0xCC01:  # lis
+            conhecido[yd] = (x & 0xFFFF) << 16
+        elif o == 14 and ya in conhecido:  # addi
+            conhecido[yd] = (conhecido[ya] + s16(x & 0xFFFF)) & 0xFFFFFFFF
+        elif o in (32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
+                   48, 49, 50, 51, 52, 53, 54, 55) and ya in conhecido:
+            ea = (conhecido[ya] + s16(x & 0xFFFF)) & 0xFFFFFFFF
+            if 0xCC000000 <= ea < 0xCC010000:
+                off = ea - 0xCC000000
+                res[next(n for b, n in HW_BLOCOS if off >= b)] += 1
+            if o in (32, 33, 34, 35, 40, 41, 42, 43) and yd != ya:
+                conhecido.pop(yd, None)
+        elif o not in (36, 37, 38, 39, 44, 45, 52, 53, 54, 55, 16, 18, 19):
+            conhecido.pop(yd, None)
+            conhecido.pop(ya, None)
+    return res
 
 
 def traduzir(ini, fim, palavras, starts, dados):
@@ -788,6 +819,9 @@ def main():
         for i, s in enumerate(ss):
             e = ss[i + 1] if i + 1 < len(ss) else fim_sec
             pal = w[(s - ini) // 4:(e - ini) // 4]
+            hw = mapa_hw(pal)
+            if hw:
+                HWMAP[s] = hw
             linhas, bloq = traduzir(s, e, pal, starts, dados)
             n = sum(1 for p in pal if p)
             tot_insn += n
@@ -863,7 +897,17 @@ def main():
         print("desconhecidas:", " ".join("%08X=%08X" % p for p in DESCONHECIDAS[:4]))
     if DESVIOS:
         print("desvios p/ meio:", " ".join("%08X>%08X" % (a, t) for a, t, _, _ in DESVIOS[:3]))
-    print("detalhes em build/diagnostico.txt")
+    with open(os.path.join("build", "hw_map.txt"), "w") as f:
+        for s in sorted(HWMAP):
+            f.write("%08X  %s\n" % (s, " ".join("%s:%d" % kv for kv in HWMAP[s].most_common())))
+    nf, na = Counter(), Counter()
+    for c in HWMAP.values():
+        for b, n in c.items():
+            nf[b] += 1
+            na[b] += n
+    print("hardware (funcoes/acessos):")
+    print("  " + " | ".join("%s %d/%d" % (b, nf[b], na[b]) for _, b in HW_BLOCOS if nf[b]))
+    print("detalhes em build/diagnostico.txt e build/hw_map.txt")
     print("C++ em build/gen/")
 
 
