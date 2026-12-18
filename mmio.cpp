@@ -13,6 +13,8 @@
 
 uint32_t g_anel[64];
 unsigned g_anel_i = 0;
+uint32_t g_pilha[2048];
+unsigned g_prof = 0;
 
 namespace {
 struct Cont { uint64_t r = 0, w = 0; };
@@ -52,11 +54,12 @@ void resumo() {
         fprintf(stderr, "  %08X %-6s leituras=%llu escritas=%llu\n", kv.first, bloco(kv.first),
                 (unsigned long long)kv.second.r, (unsigned long long)kv.second.w);
     }
-    if (g_anel_i) {
-        fprintf(stderr, "ultimas funcoes (a mais recente por ultimo):\n ");
-        unsigned total = g_anel_i < 12 ? g_anel_i : 12;
-        for (unsigned i = g_anel_i - total; i < g_anel_i; i++)
-            fprintf(stderr, " %08X", g_anel[i & 63]);
+    if (g_prof) {
+        fprintf(stderr, "pilha de chamadas (a funcao atual primeiro):\n ");
+        for (unsigned i = 0; i < 14 && i < g_prof; i++) {
+            unsigned k = g_prof - 1 - i;
+            if (k < 2048) fprintf(stderr, " %08X", g_pilha[k]);
+        }
         fprintf(stderr, "\n");
     }
 }
@@ -89,6 +92,8 @@ uint32_t apos_escrita(uint32_t a, uint32_t v, uint32_t antigo) {
     return v;
 }
 }  // namespace
+
+void re0_inicia_diag() { inicia(); }
 
 uint32_t mmio_read(uint32_t a, unsigned size) {
     inicia();

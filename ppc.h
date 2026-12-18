@@ -195,7 +195,17 @@ inline uint32_t tb_read(unsigned which) {
 #ifdef RE0_CALLS
 extern uint32_t g_anel[64];
 extern unsigned g_anel_i;
-#define RE0_ENTER(a) (g_anel[g_anel_i++ & 63] = (a))
+extern uint32_t g_pilha[2048];  // pilha de chamadas (so para diagnostico)
+extern unsigned g_prof;
+struct Quadro {
+    explicit Quadro(uint32_t a) {
+        if (g_prof < 2048) g_pilha[g_prof] = a;
+        g_prof++;
+        g_anel[g_anel_i++ & 63] = a;
+    }
+    ~Quadro() { g_prof--; }
+};
+#define RE0_ENTER(a) Quadro re0_quadro_(a)
 #else
 #define RE0_ENTER(a) ((void)0)
 #endif

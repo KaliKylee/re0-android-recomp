@@ -9,6 +9,8 @@
 #include <vector>
 #include "funcs.h"
 
+void re0_inicia_diag();
+
 static uint32_t be32(const uint8_t* p) {
     return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
 }
@@ -27,6 +29,7 @@ static std::vector<uint8_t> ler(const char* caminho, size_t max = (size_t)-1) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "uso: %s main.dol [disco.iso]\n", argv[0]); return 1; }
+    re0_inicia_diag();
     g_mem = (uint8_t*)calloc(1, 32u << 20);
 
     std::vector<uint8_t> dol = ler(argv[1]);

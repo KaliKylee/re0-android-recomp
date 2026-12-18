@@ -784,7 +784,10 @@ def traduzir(ini, fim, palavras, starts, dados):
             continue
         ultima = x
         try:
-            out += insn(x, a, ini, fim, starts, tab)
+            ls = insn(x, a, ini, fim, starts, tab)
+            if ls:
+                ls[0] += "  // %08X" % a
+            out += ls
         except Nao as e:
             bloq.add(str(e))
             if str(e) == "desconhecida":
