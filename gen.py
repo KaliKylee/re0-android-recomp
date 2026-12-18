@@ -25,6 +25,18 @@ DUROS = set()        # inicios de funcao certos (bl, prologo, entrada, secao)
 DESVIOS = []        # (endereco, alvo, inicio, fim) de desvios para o meio de funcoes
 
 
+def escreve(caminho, texto):
+    """Grava o arquivo so se o conteudo mudou (mantem o build incremental)."""
+    try:
+        with open(caminho) as f:
+            if f.read() == texto:
+                return
+    except FileNotFoundError:
+        pass
+    with open(caminho, "w") as f:
+        f.write(texto)
+
+
 class Nao(Exception):
     """Instrucao ainda nao suportada."""
 
@@ -323,6 +335,8 @@ def insn(x, a, ini, fim, starts, tab=None):
         L.append("cr_set(c, %d, %s);" % (d, e))
     elif nome == "mcrf":
         L.append("cr_setf(c, %d, cr_getf(c, %d));" % ((x >> 23) & 7, (x >> 18) & 7))
+    elif nome == "sc":  # no GameCube so invalida o cache de instrucoes
+        L.append("// sc (sem cache de instrucoes aqui)")
     elif nome == "mcrxr":
         L.append("cr_setf(c, %d, c.xer >> 28); c.xer &= 0x0FFFFFFFu;" % ((x >> 23) & 7))
     elif nome == "mtfsb1":
@@ -839,27 +853,27 @@ def main():
                 funcs.append((s, linhas))
 
     gen = os.path.join("build", "gen")
-    shutil.rmtree(gen, ignore_errors=True)
-    os.makedirs(gen)
+    os.makedirs(gen, exist_ok=True)
     shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ppc.h"), gen)
-    with open(os.path.join(gen, "funcs.h"), "w") as f:
-        f.write('#pragma once\n#include "ppc.h"\n')
-        for s, _ in funcs:
-            f.write("void f_%08X(CPU& c);\n" % s)
+    escreve(os.path.join(gen, "funcs.h"),
+            '#pragma once\n#include "ppc.h"\n'
+            + "".join("void f_%08X(CPU& c);\n" % s for s, _ in funcs))
     por_arq = 400
+    n_partes = 0
     for p in range(0, len(funcs), por_arq):
-        with open(os.path.join(gen, "part_%03d.cpp" % (p // por_arq)), "w") as f:
-            f.write('#include "funcs.h"\n\n')
-            for s, linhas in funcs[p:p + por_arq]:
-                f.write("void f_%08X(CPU& c) {\n" % s)
-                f.write("    RE0_ENTER(%s);\n" % u32(s))
-                f.write("\n".join("    " + l for l in linhas))
-                f.write("\n}\n\n")
-    with open(os.path.join(gen, "dispatch.cpp"), "w") as f:
-        f.write('#include "funcs.h"\n\nconst FuncEntry g_funcs[] = {\n')
-        for s, _ in funcs:
-            f.write("    {%s, f_%08X},\n" % (u32(s), s))
-        f.write("};\nconst uint32_t g_nfuncs = %d;\n" % len(funcs))
+        partes = ['#include "funcs.h"\n\n']
+        for s, linhas in funcs[p:p + por_arq]:
+            partes.append("void f_%08X(CPU& c) {\n    RE0_ENTER(%s);\n%s\n}\n\n"
+                          % (s, u32(s), "\n".join("    " + l for l in linhas)))
+        escreve(os.path.join(gen, "part_%03d.cpp" % (p // por_arq)), "".join(partes))
+        n_partes += 1
+    for velho in os.listdir(gen):
+        if velho.startswith("part_") and velho.endswith(".cpp") and int(velho[5:8]) >= n_partes:
+            os.remove(os.path.join(gen, velho))
+    tabela = "".join("    {%s, f_%08X},\n" % (u32(s), s) for s, _ in funcs)
+    escreve(os.path.join(gen, "dispatch.cpp"),
+            '#include "funcs.h"\n\nconst FuncEntry g_funcs[] = {\n' + tabela
+            + "};\nconst uint32_t g_nfuncs = %d;\n" % len(funcs))
     with open(os.path.join("build", "bloqueios.txt"), "w") as f:
         for b, n in contagem.most_common():
             f.write("%-28s %d\n" % (b, n))
