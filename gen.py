@@ -19,6 +19,10 @@ from collections import Counter
 from recomp import achar_funcoes, carregar, decode
 
 
+SEM_TABELA = []     # (endereco do bctr, inicio, fim, palavras anteriores)
+DESCONHECIDAS = []  # (endereco, palavra)
+
+
 class Nao(Exception):
     """Instrucao ainda nao suportada."""
 
@@ -316,6 +320,12 @@ def insn(x, a, ini, fim, starts, tab=None):
         L.append("cr_set(c, %d, %s);" % (d, e))
     elif nome == "mcrf":
         L.append("cr_setf(c, %d, cr_getf(c, %d));" % ((x >> 23) & 7, (x >> 18) & 7))
+    elif nome == "mcrxr":
+        L.append("cr_setf(c, %d, c.xer >> 28); c.xer &= 0x0FFFFFFFu;" % ((x >> 23) & 7))
+    elif nome == "mtfsb1":
+        L.append("c.fpscr |= %s;" % u32(1 << (31 - d)))
+    elif nome == "mtfsb0":
+        L.append("c.fpscr &= %s;" % u32(~(1 << (31 - d))))
     # ---- ponto flutuante e paired singles ----
     elif (nome in FMEM or nome in FA or nome in FMISC or nome in PSQ
           or nome in PSOPS):
@@ -617,6 +627,8 @@ def traduzir(ini, fim, palavras, starts, dados):
             if r:
                 tab[ini + 4 * k] = r[1]
                 alvos.update(r[1])
+            else:
+                SEM_TABELA.append((ini + 4 * k, ini, fim, palavras[max(0, k - 8):k]))
     out, bloq = [], set()
     ultima = None
     for k, x in enumerate(palavras):
@@ -630,6 +642,8 @@ def traduzir(ini, fim, palavras, starts, dados):
             out += insn(x, a, ini, fim, starts, tab)
         except Nao as e:
             bloq.add(str(e))
+            if str(e) == "desconhecida":
+                DESCONHECIDAS.append((a, x))
     if ultima is None or not terminal(ultima):
         if fim in starts:
             out.append("f_%08X(c);  // cai na proxima funcao" % fim)
@@ -711,6 +725,25 @@ def main():
     print("o que mais bloqueia (funcoes):")
     for b, n in contagem.most_common(12):
         print("  %-26s %d" % (b, n))
+    pad, exemplo = Counter(), {}
+    with open(os.path.join("build", "diagnostico.txt"), "w") as f:
+        f.write("bctr sem tabela: %d\n\n" % len(SEM_TABELA))
+        for a, ini_f, fim_f, ant in SEM_TABELA:
+            chave = " ".join((decode(w) or "?") for w in ant[-5:])
+            pad[chave] += 1
+            exemplo.setdefault(chave, a)
+            f.write("%08X (funcao %08X-%08X)\n" % (a, ini_f, fim_f))
+            for w in ant:
+                f.write("    %08X  %s\n" % (w, decode(w) or "?"))
+        f.write("\ndesconhecidas:\n")
+        for a, w in DESCONHECIDAS:
+            f.write("%08X = %08X\n" % (a, w))
+    print("bctr sem tabela, padroes (ult. 5 instr.):")
+    for chave, n in pad.most_common(6):
+        print("  %3d  %s  (ex. %08X)" % (n, chave, exemplo[chave]))
+    if DESCONHECIDAS:
+        print("desconhecidas:", " ".join("%08X=%08X" % p for p in DESCONHECIDAS[:4]))
+    print("detalhes em build/diagnostico.txt")
     print("C++ em build/gen/")
 
 
