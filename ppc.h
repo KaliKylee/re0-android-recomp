@@ -18,6 +18,7 @@ struct CPU {
     double ps1[32];    // segunda metade dos paired singles (ps0 fica em f[])
     uint32_t msr;
     uint32_t spr[1024];  // SPRs sem tratamento especial (so guardam o valor)
+    uint32_t sr[16];     // registradores de segmento
 };
 
 // ---- memoria ---------------------------------------------------------

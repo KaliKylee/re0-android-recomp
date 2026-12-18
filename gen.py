@@ -21,6 +21,7 @@ from recomp import achar_funcoes, carregar, decode
 
 SEM_TABELA = []     # (endereco do bctr, inicio, fim, palavras anteriores)
 DESCONHECIDAS = []  # (endereco, palavra)
+DESVIOS = []        # (endereco, alvo, inicio, fim) de desvios para o meio de funcoes
 
 
 class Nao(Exception):
@@ -172,6 +173,7 @@ def insn(x, a, ini, fim, starts, tab=None):
             return ["goto L_%08X;" % alvo]
         if alvo in starts:
             return ["f_%08X(c); return;" % alvo]
+        DESVIOS.append((a, alvo, ini, fim))
         raise Nao("desvio para meio de funcao")
 
     if nome is None:
@@ -326,6 +328,18 @@ def insn(x, a, ini, fim, starts, tab=None):
         L.append("c.fpscr |= %s;" % u32(1 << (31 - d)))
     elif nome == "mtfsb0":
         L.append("c.fpscr &= %s;" % u32(~(1 << (31 - d))))
+    elif nome == "lwbrx":
+        L.append("%s = __builtin_bswap32(rd32(%s));" % (R(d), ea_x()))
+    elif nome == "lhbrx":
+        L.append("%s = __builtin_bswap16((uint16_t)rd16(%s));" % (R(d), ea_x()))
+    elif nome == "stwbrx":
+        L.append("wr32(%s, __builtin_bswap32(%s));" % (ea_x(), R(d)))
+    elif nome == "sthbrx":
+        L.append("wr16(%s, __builtin_bswap16((uint16_t)%s));" % (ea_x(), R(d)))
+    elif nome == "mfsr":
+        L.append("%s = c.sr[%d];" % (R(d), ra & 15))
+    elif nome == "mtsr":
+        L.append("c.sr[%d] = %s;" % (ra & 15, R(d)))
     # ---- ponto flutuante e paired singles ----
     elif (nome in FMEM or nome in FA or nome in FMISC or nome in PSQ
           or nome in PSOPS):
@@ -515,13 +529,16 @@ def ler32(dados, a):
     return None
 
 
-def achar_tabela(pal, k, ini, fim, dados):
+def achar_tabela(pal, k, ini, fim, dados, info=None):
     """Procura a tabela de um 'bctr' (padrao lis/addi + lwzx + mtctr).
-    Devolve (endereco_da_tabela, [alvos]) ou None."""
+    Devolve (endereco_da_tabela, [alvos]) ou None (e o motivo em info)."""
+    motivo = "sem lwzx perto"
     for j in range(k - 1, max(-1, k - 40), -1):
         x = pal[j]
         if x >> 26 != 31 or (x >> 1) & 0x3FF != 23:  # lwzx
             continue
+        if motivo == "sem lwzx perto":
+            motivo = "sem lis/addi"
         for reg in ((x >> 16) & 31, (x >> 11) & 31):
             if reg == 0:
                 continue
@@ -539,6 +556,10 @@ def achar_tabela(pal, k, ini, fim, dados):
             if hi is None or lo is None:
                 continue
             base = (hi + lo) & 0xFFFFFFFF
+            primeiro = ler32(dados, base)
+            if primeiro is None:
+                motivo = "tabela %08X fora dos dados" % base
+                continue
             alvos = []
             a = base
             while True:
@@ -550,6 +571,9 @@ def achar_tabela(pal, k, ini, fim, dados):
                 a += 4
             if alvos:
                 return base, alvos
+            motivo = "1a entrada %08X fora de %08X-%08X (tabela %08X)" % (primeiro, ini, fim, base)
+    if info is not None:
+        info.append(motivo)
     return None
 
 
@@ -615,6 +639,10 @@ def candidatos(codigo, dados, lista):
     return achados
 
 
+def fim_de_bloco(x):
+    return terminal(x) or x in (0x4E800420, 0x4C000064)  # bctr, rfi
+
+
 def traduzir(ini, fim, palavras, starts, dados):
     """Devolve (linhas, bloqueios). linhas e None se algo nao e suportado."""
     alvos, tab = set(), {}
@@ -623,19 +651,25 @@ def traduzir(ini, fim, palavras, starts, dados):
         if t is not None and ini <= t < fim:
             alvos.add(t)
         elif x == 0x4E800420:
-            r = achar_tabela(palavras, k, ini, fim, dados)
+            info = []
+            r = achar_tabela(palavras, k, ini, fim, dados, info)
             if r:
                 tab[ini + 4 * k] = r[1]
                 alvos.update(r[1])
             else:
-                SEM_TABELA.append((ini + 4 * k, ini, fim, palavras[max(0, k - 8):k]))
+                SEM_TABELA.append((ini + 4 * k, ini, fim, palavras[max(0, k - 8):k],
+                                   info[0] if info else ""))
     out, bloq = [], set()
     ultima = None
+    apos = False  # estamos depois do fim da funcao (so sobra dado)?
     for k, x in enumerate(palavras):
         a = ini + 4 * k
         if a in alvos:
             out.append("L_%08X:;" % a)
+            apos = False
         if x == 0:  # preenchimento
+            continue
+        if apos and decode(x) is None:  # tabela/texto embutido depois do codigo
             continue
         ultima = x
         try:
@@ -644,7 +678,8 @@ def traduzir(ini, fim, palavras, starts, dados):
             bloq.add(str(e))
             if str(e) == "desconhecida":
                 DESCONHECIDAS.append((a, x))
-    if ultima is None or not terminal(ultima):
+        apos = fim_de_bloco(x)
+    if ultima is None or not fim_de_bloco(ultima):
         if fim in starts:
             out.append("f_%08X(c);  // cai na proxima funcao" % fim)
         else:
@@ -725,24 +760,35 @@ def main():
     print("o que mais bloqueia (funcoes):")
     for b, n in contagem.most_common(12):
         print("  %-26s %d" % (b, n))
-    pad, exemplo = Counter(), {}
+    pad, exemplo, motivos, ex_mot = Counter(), {}, Counter(), {}
     with open(os.path.join("build", "diagnostico.txt"), "w") as f:
         f.write("bctr sem tabela: %d\n\n" % len(SEM_TABELA))
-        for a, ini_f, fim_f, ant in SEM_TABELA:
+        for a, ini_f, fim_f, ant, mot in SEM_TABELA:
             chave = " ".join((decode(w) or "?") for w in ant[-5:])
             pad[chave] += 1
             exemplo.setdefault(chave, a)
-            f.write("%08X (funcao %08X-%08X)\n" % (a, ini_f, fim_f))
+            cat = ("entrada fora da funcao" if mot.startswith("1a entrada")
+                   else "tabela fora dos dados" if mot.startswith("tabela") else mot)
+            motivos[cat] += 1
+            ex_mot.setdefault(cat, (a, mot))
+            f.write("%08X (funcao %08X-%08X)  %s\n" % (a, ini_f, fim_f, mot))
             for w in ant:
                 f.write("    %08X  %s\n" % (w, decode(w) or "?"))
         f.write("\ndesconhecidas:\n")
         for a, w in DESCONHECIDAS:
             f.write("%08X = %08X\n" % (a, w))
-    print("bctr sem tabela, padroes (ult. 5 instr.):")
-    for chave, n in pad.most_common(6):
-        print("  %3d  %s  (ex. %08X)" % (n, chave, exemplo[chave]))
+        f.write("\ndesvios para o meio de funcoes:\n")
+        for a, t, i_f, f_f in DESVIOS:
+            f.write("%08X -> %08X (funcao %08X-%08X)\n" % (a, t, i_f, f_f))
+    print("bctr sem tabela, motivos:")
+    for cat, n in motivos.most_common(5):
+        a, mot = ex_mot[cat]
+        print("  %3d  %s" % (n, cat))
+        print("       ex. %08X: %s" % (a, mot))
     if DESCONHECIDAS:
         print("desconhecidas:", " ".join("%08X=%08X" % p for p in DESCONHECIDAS[:4]))
+    if DESVIOS:
+        print("desvios p/ meio:", " ".join("%08X>%08X" % (a, t) for a, t, _, _ in DESVIOS[:3]))
     print("detalhes em build/diagnostico.txt")
     print("C++ em build/gen/")
 
