@@ -21,6 +21,7 @@ from recomp import achar_funcoes, carregar, decode
 
 SEM_TABELA = []     # (endereco do bctr, inicio, fim, palavras anteriores)
 DESCONHECIDAS = []  # (endereco, palavra)
+DUROS = set()        # inicios de funcao certos (bl, prologo, entrada, secao)
 DESVIOS = []        # (endereco, alvo, inicio, fim) de desvios para o meio de funcoes
 
 
@@ -529,9 +530,11 @@ def ler32(dados, a):
     return None
 
 
-def achar_tabela(pal, k, ini, fim, dados, info=None):
-    """Procura a tabela de um 'bctr' (padrao lis/addi + lwzx + mtctr).
-    Devolve (endereco_da_tabela, [alvos]) ou None (e o motivo em info)."""
+def achar_tabela(pal, k, ini, fim, dados, info=None, lim_sec=None):
+    """Procura a tabela de um 'bctr' (padrao: constante + indice*4 + lwzx + mtctr).
+    Segue lis/addi/ori/mr para achar o endereco da tabela e usa o 'cmplwi'
+    anterior para saber quantos casos existem. Devolve (tabela, [alvos]) ou
+    None (com o motivo em info). lim_sec: limite relaxado para os alvos."""
     motivo = "sem lwzx perto"
     for j in range(k - 1, max(-1, k - 40), -1):
         x = pal[j]
@@ -539,42 +542,74 @@ def achar_tabela(pal, k, ini, fim, dados, info=None):
             continue
         if motivo == "sem lwzx perto":
             motivo = "sem lis/addi"
-        for reg in ((x >> 16) & 31, (x >> 11) & 31):
-            if reg == 0:
+        val = {}  # constantes conhecidas antes do lwzx
+        for y in pal[max(0, j - 60):j]:
+            o, yd, ya, yb = y >> 26, (y >> 21) & 31, (y >> 16) & 31, (y >> 11) & 31
+            if o in (14, 15):  # addi / addis (li / lis quando ra = 0)
+                b0 = 0 if ya == 0 else val.get(ya)
+                imm = (y & 0xFFFF) << 16 if o == 15 else s16(y & 0xFFFF)
+                if b0 is None:
+                    val.pop(yd, None)
+                else:
+                    val[yd] = (b0 + imm) & 0xFFFFFFFF
+            elif o == 24:  # ori rA, rS, imm
+                v0 = val.get(yd)
+                if v0 is None:
+                    val.pop(ya, None)
+                else:
+                    val[ya] = v0 | (y & 0xFFFF)
+            elif o == 31 and (y >> 1) & 0x3FF == 444 and yd == yb:  # mr rA, rS
+                v0 = val.get(yd)
+                if v0 is None:
+                    val.pop(ya, None)
+                else:
+                    val[ya] = v0
+        ra_, rb_ = (x >> 16) & 31, (x >> 11) & 31
+        for reg, idx in ((ra_, rb_), (rb_, ra_)):
+            if reg == 0 or reg not in val:
                 continue
-            lo = hi = None
-            for m in range(j - 1, max(-1, j - 40), -1):
-                y = pal[m]
-                o, yd, ya = y >> 26, (y >> 21) & 31, (y >> 16) & 31
-                if lo is None and o == 14 and yd == reg and ya == reg:
-                    lo = s16(y & 0xFFFF)
-                elif lo is None and o == 24 and yd == reg and ya == reg:
-                    lo = y & 0xFFFF
-                elif o == 15 and yd == reg and ya == 0:
-                    hi = (y & 0xFFFF) << 16
-                    break
-            if hi is None or lo is None:
-                continue
-            base = (hi + lo) & 0xFFFFFFFF
+            base = val[reg]
             primeiro = ler32(dados, base)
             if primeiro is None:
                 motivo = "tabela %08X fora dos dados" % base
                 continue
+            n = None  # numero de casos, pelo cmplwi que antecede o indice
+            for m in range(j - 1, max(-1, j - 40), -1):
+                y = pal[m]
+                if (y >> 26 == 21 and (y >> 16) & 31 == idx and (y >> 11) & 31 == 2
+                        and (y >> 6) & 31 == 0 and (y >> 1) & 31 == 29):
+                    src = (y >> 21) & 31
+                    for m2 in range(m - 1, max(-1, m - 40), -1):
+                        z = pal[m2]
+                        if z >> 26 == 10 and (z >> 16) & 31 == src:  # cmplwi
+                            n = (z & 0xFFFF) + 1
+                            break
+                    break
+            lim = lim_sec if (n is not None and lim_sec is not None) else fim
             alvos = []
             a = base
-            while True:
+            cnt = 0
+            while n is None or cnt < n:
                 v = ler32(dados, a)
-                if v is None or v & 3 or not (ini <= v < fim):
+                if v is None or v & 3 or not (ini <= v < lim):
                     break
                 if v not in alvos:
                     alvos.append(v)
                 a += 4
+                cnt += 1
             if alvos:
                 return base, alvos
             motivo = "1a entrada %08X fora de %08X-%08X (tabela %08X)" % (primeiro, ini, fim, base)
     if info is not None:
         info.append(motivo)
     return None
+
+
+def fim_secao(codigo, a):
+    for ini, w in codigo:
+        if ini <= a < ini + 4 * len(w):
+            return ini + 4 * len(w)
+    return a
 
 
 def faixas(codigo, lista):
@@ -608,7 +643,7 @@ def candidatos(codigo, dados, lista):
     for s, e, pal in faixas(codigo, lista):
         for k, x in enumerate(pal):
             if x == 0x4E800420:
-                r = achar_tabela(pal, k, s, e, dados)
+                r = achar_tabela(pal, k, s, e, dados, None, fim_secao(codigo, s))
                 if r:
                     tab_words.update(r[0] + 4 * j for j in range(len(r[1])))
     achados = set()
@@ -643,6 +678,50 @@ def fim_de_bloco(x):
     return terminal(x) or x in (0x4E800420, 0x4C000064)  # bctr, rfi
 
 
+def desvios_cruzados(codigo, starts):
+    """Desvios que saem da funcao viram pontos de entrada (ate estabilizar)."""
+    faixa = [(i, i + 4 * len(w)) for i, w in codigo]
+    while True:
+        lista = sorted(starts)
+        novos = set()
+        for ini, w in codigo:
+            for k, x in enumerate(w):
+                t = alvo_desvio(x, ini + 4 * k)
+                if t is None or not any(lo <= t < hi for lo, hi in faixa):
+                    continue
+                if bisect_right(lista, ini + 4 * k) != bisect_right(lista, t):
+                    novos.add(t)
+        if novos <= starts:
+            return starts
+        starts |= novos
+
+
+def fundir_tabelas(codigo, dados, starts, duros):
+    """Se os casos de um switch ficam depois de um limite 'mole' de funcao,
+    remove esse limite (o switch e a funcao inteira)."""
+    for _ in range(6):
+        lista = sorted(starts)
+        mudou = False
+        for s, e, pal in faixas(codigo, lista):
+            for k, x in enumerate(pal):
+                if x != 0x4E800420:
+                    continue
+                r = achar_tabela(pal, k, s, e, dados, None, fim_secao(codigo, s))
+                if not r:
+                    continue
+                topo = max(r[1]) + 4
+                if topo <= e:
+                    continue
+                meio = [t for t in lista if s < t < topo]
+                if any(t in duros for t in meio):
+                    continue
+                for t in meio:
+                    starts.discard(t)
+                    mudou = True
+        if not mudou:
+            break
+
+
 def traduzir(ini, fim, palavras, starts, dados):
     """Devolve (linhas, bloqueios). linhas e None se algo nao e suportado."""
     alvos, tab = set(), {}
@@ -657,8 +736,8 @@ def traduzir(ini, fim, palavras, starts, dados):
                 tab[ini + 4 * k] = r[1]
                 alvos.update(r[1])
             else:
-                SEM_TABELA.append((ini + 4 * k, ini, fim, palavras[max(0, k - 8):k],
-                                   info[0] if info else ""))
+                mot = (info[0] if info else "") + (" fim=duro" if fim in DUROS else " fim=mole")
+                SEM_TABELA.append((ini + 4 * k, ini, fim, palavras[max(0, k - 8):k], mot))
     out, bloq = [], set()
     ultima = None
     apos = False  # estamos depois do fim da funcao (so sobra dado)?
@@ -692,21 +771,13 @@ def main():
         sys.exit(__doc__)
     codigo, entrada = carregar(sys.argv[1])
     dados = secoes(sys.argv[1])
-    starts = set(achar_funcoes(codigo, entrada)) | {i for i, _ in codigo}
+    duros = set(achar_funcoes(codigo, entrada)) | {i for i, _ in codigo}
+    DUROS.update(duros)
+    starts = set(duros)
     starts |= candidatos(codigo, dados, sorted(starts))
-
-    # desvios (sem link) que saem da funcao viram novos pontos de entrada
-    lista = sorted(starts)
-    faixa = [(i, i + 4 * len(w)) for i, w in codigo]
-    novos = set()
-    for ini, w in codigo:
-        for k, x in enumerate(w):
-            t = alvo_desvio(x, ini + 4 * k)
-            if t is None or not any(lo <= t < hi for lo, hi in faixa):
-                continue
-            if bisect_right(lista, ini + 4 * k) != bisect_right(lista, t):
-                novos.add(t)
-    starts |= novos
+    starts = desvios_cruzados(codigo, starts)
+    fundir_tabelas(codigo, dados, starts, duros)
+    starts = desvios_cruzados(codigo, starts)
     lista = sorted(starts)
 
     funcs, contagem = [], Counter()
@@ -761,6 +832,7 @@ def main():
     for b, n in contagem.most_common(12):
         print("  %-26s %d" % (b, n))
     pad, exemplo, motivos, ex_mot = Counter(), {}, Counter(), {}
+    durezas = Counter()
     with open(os.path.join("build", "diagnostico.txt"), "w") as f:
         f.write("bctr sem tabela: %d\n\n" % len(SEM_TABELA))
         for a, ini_f, fim_f, ant, mot in SEM_TABELA:
@@ -770,6 +842,7 @@ def main():
             cat = ("entrada fora da funcao" if mot.startswith("1a entrada")
                    else "tabela fora dos dados" if mot.startswith("tabela") else mot)
             motivos[cat] += 1
+            durezas[(cat, mot.rsplit("=", 1)[-1])] += 1
             ex_mot.setdefault(cat, (a, mot))
             f.write("%08X (funcao %08X-%08X)  %s\n" % (a, ini_f, fim_f, mot))
             for w in ant:
@@ -785,6 +858,7 @@ def main():
         a, mot = ex_mot[cat]
         print("  %3d  %s" % (n, cat))
         print("       ex. %08X: %s" % (a, mot))
+        print("       fim duro: %d | mole: %d" % (durezas[(cat, "duro")], durezas[(cat, "mole")]))
     if DESCONHECIDAS:
         print("desconhecidas:", " ".join("%08X=%08X" % p for p in DESCONHECIDAS[:4]))
     if DESVIOS:
