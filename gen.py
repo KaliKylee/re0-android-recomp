@@ -849,6 +849,7 @@ def main():
             f.write('#include "funcs.h"\n\n')
             for s, linhas in funcs[p:p + por_arq]:
                 f.write("void f_%08X(CPU& c) {\n" % s)
+                f.write("    RE0_ENTER(%s);\n" % u32(s))
                 f.write("\n".join("    " + l for l in linhas))
                 f.write("\n}\n\n")
     with open(os.path.join(gen, "dispatch.cpp"), "w") as f:

@@ -1,19 +1,23 @@
 // mmio.cpp - hardware do GameCube visto pela CPU (0xCC00xxxx e EFB 0xC8000000).
-// Primeira versao: registra os acessos e devolve o ultimo valor escrito.
+// Registra os acessos, devolve o ultimo valor escrito e imita o comportamento
+// minimo de cada bloco (bits que se zeram sozinhos, transferencias instantaneas).
 // Se o codigo ficar lendo o mesmo registrador sem parar, avisa e aborta.
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <unistd.h>
 #include <vector>
-#include <algorithm>
 #include "ppc.h"
+
+uint32_t g_anel[64];
+unsigned g_anel_i = 0;
 
 namespace {
 struct Cont { uint64_t r = 0, w = 0; };
 std::map<uint32_t, Cont> g_cont;
-std::map<uint32_t, uint32_t> g_sombra;  // ultimo valor escrito em cada registrador
+std::map<uint32_t, uint32_t> g_sombra;  // valor atual de cada registrador
 uint32_t g_ult_leitura = 0;
 uint64_t g_repeticoes = 0;
 uint64_t g_fifo_bytes = 0;
@@ -44,9 +48,16 @@ void resumo() {
         return a.second.r + a.second.w > b.second.r + b.second.w; });
     int n = 0;
     for (auto& kv : v) {
-        if (n++ >= 30) break;
+        if (n++ >= 20) break;
         fprintf(stderr, "  %08X %-6s leituras=%llu escritas=%llu\n", kv.first, bloco(kv.first),
                 (unsigned long long)kv.second.r, (unsigned long long)kv.second.w);
+    }
+    if (g_anel_i) {
+        fprintf(stderr, "ultimas funcoes (a mais recente por ultimo):\n ");
+        unsigned total = g_anel_i < 12 ? g_anel_i : 12;
+        for (unsigned i = g_anel_i - total; i < g_anel_i; i++)
+            fprintf(stderr, " %08X", g_anel[i & 63]);
+        fprintf(stderr, "\n");
     }
 }
 void ao_abortar(int) { resumo(); _exit(134); }
@@ -62,6 +73,20 @@ void log(const char* tipo, uint32_t a, unsigned size, uint32_t v, bool novo) {
         g_linhas++;
         fprintf(stderr, "[HW] %s %-6s %08X (%u) %08X\n", tipo, bloco(a), a, size, v);
     }
+}
+
+// EXI: 3 canais de 0x14 bytes desde 0xCC006800 (CSR, MAR, LENGTH, CR, DATA)
+bool exi_reg(uint32_t a, uint32_t off) {
+    return a >= 0xCC006800 && a < 0xCC00683C && ((a - 0xCC006800) % 0x14) == off;
+}
+
+// valor que fica no registrador depois de uma escrita
+uint32_t apos_escrita(uint32_t a, uint32_t v, uint32_t antigo) {
+    if (exi_reg(a, 0x0C)) return v & ~1u;                          // transferencia termina na hora
+    if (exi_reg(a, 0x00)) return (v & ~0x080Au) | (antigo & 0x080A & ~v);  // bits 1,3,11: escrever 1 limpa
+    if (a == 0xCC00500A) return (v & ~0x00ABu) | (antigo & 0x00AA & ~v);   // DSP_CSR: RES se zera; flags limpam com 1
+    if (a == 0xCC006C00) return (v & ~0x28u) | (antigo & 0x08 & ~v);      // AI_CONTROL: SCRESET se zera
+    return v;
 }
 }  // namespace
 
@@ -96,7 +121,8 @@ void mmio_write(uint32_t a, uint32_t v, unsigned size) {
     auto& c = g_cont[a];
     bool novo = (c.r + c.w) == 0;
     c.w++;
-    g_sombra[a] = v;
+    uint32_t antigo = g_sombra.count(a) ? g_sombra[a] : 0;
+    g_sombra[a] = apos_escrita(a, v, antigo);
     g_repeticoes = 0;
     log("E", a, size, v, novo);
 }

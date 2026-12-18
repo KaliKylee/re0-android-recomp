@@ -191,6 +191,15 @@ inline uint32_t tb_read(unsigned which) {
     return which == 269 ? (uint32_t)(tb >> 32) : (uint32_t)tb;
 }
 
+// ---- rastreio das ultimas funcoes chamadas (ligado com -DRE0_CALLS) -----
+#ifdef RE0_CALLS
+extern uint32_t g_anel[64];
+extern unsigned g_anel_i;
+#define RE0_ENTER(a) (g_anel[g_anel_i++ & 63] = (a))
+#else
+#define RE0_ENTER(a) ((void)0)
+#endif
+
 // ---- funcoes e chamadas indiretas ------------------------------------
 typedef void (*Fn)(CPU&);
 struct FuncEntry { uint32_t addr; Fn fn; };
