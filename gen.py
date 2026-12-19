@@ -335,6 +335,10 @@ def insn(x, a, ini, fim, starts, tab=None):
         L.append("cr_set(c, %d, %s);" % (d, e))
     elif nome == "mcrf":
         L.append("cr_setf(c, %d, cr_getf(c, %d));" % ((x >> 23) & 7, (x >> 18) & 7))
+    elif nome == "rfi":
+        # salta para SRR0 (como o RealMode do SDK); se SRR0 e o endereco de retorno, e um 'blr'
+        L.append("{ c.msr = c.spr[27]; uint32_t t = c.spr[26] | 0x80000000u; "
+                 "if (t == c.lr) return; call_ind(c, t); return; }")
     elif nome == "sc":  # no GameCube so invalida o cache de instrucoes
         L.append("// sc (sem cache de instrucoes aqui)")
     elif nome == "mcrxr":
